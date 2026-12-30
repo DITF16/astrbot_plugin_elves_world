@@ -1,4 +1,4 @@
-"""Regression tests for saving region edits through the Web admin API."""
+"""Exercise real Web admin handlers without an HTTP client dependency or listener."""
 
 import asyncio
 import importlib
@@ -9,19 +9,34 @@ import types
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
-import httpx
 import pytest
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "elves_world_issue_2"
 INITIAL_REGIONS = {
-    "新手森林": {"id": "新手森林", "name": "新手森林", "stamina_cost": 10},
+    "新手森林": {
+        "id": "新手森林",
+        "name": "新手森林",
+        "stamina_cost": 10,
+        "boss": "森林守护者",
+        "events": ["treasure_chest", "healing_spring"],
+        "wild_monsters": [
+            {"monster_id": "青叶狐", "weight": 30},
+            {"monster_id": "冰晶兔", "weight": 25},
+        ],
+        "unlock_requires": {"type": "level", "value": 5},
+        "custom_metadata": {"enabled": True},
+    },
     "翠绿草原": {"id": "翠绿草原", "name": "翠绿草原", "stamina_cost": 12},
 }
+# Match saveRegion(): the query keeps the old ID, while body.id follows the name.
 REGION_EDIT = {
-    "id": "新手森林",
+    "id": "更新后的森林",
     "name": "更新后的森林",
     "level_range": [1, 10],
     "stamina_cost": 5,
@@ -33,11 +48,15 @@ REGION_EDIT = {
 
 
 class RecordingRegionConfig:
-    """A dictionary-backed config double exposing only the real async write API."""
+    """Dictionary-backed config boundary with only the supported async write API."""
 
     def __init__(self):
         self.regions = deepcopy(INITIAL_REGIONS)
         self.saved_items = []
+
+    def get_item(self, config_name, item_id):
+        assert config_name == "regions"
+        return deepcopy(self.regions.get(item_id))
 
     async def set_item_async(self, config_name, item_id, item_data):
         await asyncio.sleep(0)
@@ -101,15 +120,38 @@ def make_server(modules, config):
 
 
 async def request(server, method, path, *, payload=None, authenticated=True):
-    headers = {}
+    """Call the real registered handler using a real in-memory Starlette request."""
+    url = urlsplit(path)
+    query = dict(parse_qsl(url.query))
+    headers = []
     if authenticated:
-        headers["Authorization"] = f"Bearer {server.auth.create_token()}"
-    # ASGITransport handles requests entirely in memory, without a listener.
-    transport = httpx.ASGITransport(app=server.create_app())
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://testserver"
-    ) as client:
-        return await client.request(method, path, json=payload, headers=headers)
+        token = server.auth.create_token()
+        headers.append((b"authorization", f"Bearer {token}".encode("ascii")))
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    incoming = Request(
+        {
+            "type": "http",
+            "method": method,
+            "path": url.path,
+            "query_string": urlencode(query).encode("ascii"),
+            "headers": headers,
+        },
+        receive=receive,
+    )
+    route = next(
+        route for route in server.create_app().routes
+        if route.path == url.path and method in route.methods
+    )
+    try:
+        response = await route.endpoint(incoming, **query)
+    except HTTPException as exc:
+        # Emulate the framework's exception response, without replacing handlers.
+        response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    return response.status_code, json.loads(response.body)
 
 
 @pytest.mark.parametrize(
@@ -117,7 +159,7 @@ async def request(server, method, path, *, payload=None, authenticated=True):
     [
         REGION_EDIT,
         {
-            "id": "新手森林",
+            "id": "名称已清空",
             "name": "",
             "level_range": [0, 0],
             "stamina_cost": 0,
@@ -128,51 +170,137 @@ async def request(server, method, path, *, payload=None, authenticated=True):
     ],
     ids=["normal-edit", "empty-and-zero-values"],
 )
-def test_region_edit_awaits_save_and_preserves_other_regions(modules, payload):
+def test_region_edit_awaits_save_and_preserves_omitted_fields(modules, payload):
     config = RecordingRegionConfig()
     assert hasattr(config, "set_item") is False
-    server = make_server(modules, config)
+    expected_region = {**INITIAL_REGIONS["新手森林"], **payload, "id": "新手森林"}
 
-    response = asyncio.run(
-        request(server, "PUT", "/api/regions/update?id=新手森林", payload=payload)
-    )
-
-    assert response.status_code == 200, response.json()
-    assert response.json() == {"success": True, "message": "更新成功"}
-    assert config.saved_items == [("regions", "新手森林", payload)]
-    assert config.regions == {**INITIAL_REGIONS, "新手森林": payload}
-
-
-def test_unauthorized_region_edit_does_not_save(modules):
-    config = RecordingRegionConfig()
-    response = asyncio.run(
+    status, body = asyncio.run(
         request(
             make_server(modules, config),
             "PUT",
             "/api/regions/update?id=新手森林",
-            payload=REGION_EDIT,
-            authenticated=False,
+            payload=payload,
         )
     )
 
-    assert response.status_code == 401
-    assert response.json() == {"detail": "未授权"}
+    assert (status, body) == (200, {"success": True, "message": "更新成功"})
+    assert config.saved_items == [("regions", "新手森林", expected_region)]
+    assert config.regions == {**INITIAL_REGIONS, "新手森林": expected_region}
+    assert config.regions["新手森林"]["boss"] == "森林守护者"
+    assert config.regions["新手森林"]["events"] == ["treasure_chest", "healing_spring"]
+    assert config.regions["新手森林"]["custom_metadata"] == {"enabled": True}
+    assert config.regions["新手森林"]["wild_monsters"] == payload["wild_monsters"]
+    assert config.regions["新手森林"]["unlock_requires"] is None
+
+
+def test_explicit_metadata_and_nested_values_replace_instead_of_deep_merge(modules):
+    config = RecordingRegionConfig()
+    payload = {
+        "boss": None,
+        "events": [],
+        "wild_monsters": [],
+        "unlock_requires": {"type": "boss", "id": "炎龙之王"},
+    }
+    status, body = asyncio.run(
+        request(
+            make_server(modules, config),
+            "PUT",
+            "/api/regions/update?id=新手森林",
+            payload=payload,
+        )
+    )
+
+    assert (status, body) == (200, {"success": True, "message": "更新成功"})
+    assert config.regions == {
+        **INITIAL_REGIONS,
+        "新手森林": {**INITIAL_REGIONS["新手森林"], **payload},
+    }
+    assert config.regions["新手森林"]["boss"] is None
+    assert config.regions["新手森林"]["events"] == []
+    assert config.regions["新手森林"]["wild_monsters"] == []
+    assert config.regions["新手森林"]["unlock_requires"] == {
+        "type": "boss", "id": "炎龙之王",
+    }
+
+
+@pytest.mark.parametrize("new_name", ["重命名森林", "翠绿草原"])
+def test_rename_keeps_query_id_and_subsequent_edits_reach_the_same_region(modules, new_name):
+    config = RecordingRegionConfig()
+    server = make_server(modules, config)
+
+    async def scenario():
+        status, body = await request(
+            server, "PUT", "/api/regions/update?id=新手森林",
+            payload={**REGION_EDIT, "id": new_name, "name": new_name},
+        )
+        assert (status, body) == (200, {"success": True, "message": "更新成功"})
+        assert set(config.regions) == {"新手森林", "翠绿草原"}
+        assert config.regions["新手森林"]["id"] == "新手森林"
+        assert config.regions["新手森林"]["name"] == new_name
+        assert config.regions["翠绿草原"] == INITIAL_REGIONS["翠绿草原"]
+
+        status, listed = await request(server, "GET", "/api/regions")
+        assert status == 200
+        assert listed == {
+            "success": True, "data": list(config.regions.values()), "total": 2,
+        }
+        original_id = listed["data"][0]["id"]
+        assert original_id == "新手森林"
+        status, body = await request(
+            server, "PUT", f"/api/regions/update?id={original_id}",
+            payload={"id": new_name, "name": new_name, "stamina_cost": 3},
+        )
+        assert (status, body) == (200, {"success": True, "message": "更新成功"})
+        assert [saved[1] for saved in config.saved_items] == ["新手森林", "新手森林"]
+        assert config.regions["新手森林"]["stamina_cost"] == 3
+        assert config.regions["新手森林"]["id"] == "新手森林"
+        assert config.regions["翠绿草原"] == INITIAL_REGIONS["翠绿草原"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_status", "detail"),
+    [
+        ("/api/regions/update", 400, "缺少id参数"),
+        ("/api/regions/update?id=不存在的区域", 404, "区域不存在"),
+    ],
+)
+def test_missing_region_id_is_rejected_without_writing(modules, path, expected_status, detail):
+    config = RecordingRegionConfig()
+    status, body = asyncio.run(
+        request(make_server(modules, config), "PUT", path, payload=REGION_EDIT)
+    )
+
+    assert (status, body) == (expected_status, {"detail": detail})
+    assert config.saved_items == []
+    assert config.regions == INITIAL_REGIONS
+
+
+def test_unauthorized_region_edit_does_not_save(modules):
+    config = RecordingRegionConfig()
+    status, body = asyncio.run(
+        request(
+            make_server(modules, config), "PUT", "/api/regions/update?id=新手森林",
+            payload=REGION_EDIT, authenticated=False,
+        )
+    )
+
+    assert (status, body) == (401, {"detail": "未授权"})
     assert config.saved_items == []
     assert config.regions == INITIAL_REGIONS
 
 
 def test_region_list_remains_read_only(modules):
     config = RecordingRegionConfig()
-    response = asyncio.run(
+    status, body = asyncio.run(
         request(make_server(modules, config), "GET", "/api/regions")
     )
 
-    assert response.status_code == 200
-    assert response.json() == {
-        "success": True,
-        "data": list(INITIAL_REGIONS.values()),
-        "total": 2,
-    }
+    assert (status, body) == (200, {
+        "success": True, "data": list(INITIAL_REGIONS.values()), "total": 2,
+    })
     assert config.saved_items == []
     assert config.regions == INITIAL_REGIONS
 
@@ -188,18 +316,18 @@ def test_region_edit_persists_with_real_config_and_notifies_callbacks(modules, r
         saved_regions.append(config.regions)
 
     config.register_update_callback(record_async_update)
-    response = asyncio.run(
+    status, body = asyncio.run(
         request(
-            make_server(modules, config),
-            "PUT",
-            "/api/regions/update?id=新手森林",
+            make_server(modules, config), "PUT", "/api/regions/update?id=新手森林",
             payload=REGION_EDIT,
         )
     )
 
-    assert response.status_code == 200, response.json()
-    assert response.json() == {"success": True, "message": "更新成功"}
-    expected = {**INITIAL_REGIONS, "新手森林": REGION_EDIT}
+    assert (status, body) == (200, {"success": True, "message": "更新成功"})
+    expected = {
+        **INITIAL_REGIONS,
+        "新手森林": {**INITIAL_REGIONS["新手森林"], **REGION_EDIT, "id": "新手森林"},
+    }
     assert config.regions == expected
     regions_file = config.data_path / "regions.json"
     assert json.loads(regions_file.read_text(encoding="utf-8")) == expected
@@ -216,17 +344,14 @@ def test_corrupted_region_config_does_not_report_success(modules, real_config):
     saved_regions = []
     config.register_update_callback(lambda: saved_regions.append(config.regions))
 
-    response = asyncio.run(
+    status, body = asyncio.run(
         request(
-            make_server(modules, config),
-            "PUT",
-            "/api/regions/update?id=新手森林",
+            make_server(modules, config), "PUT", "/api/regions/update?id=新手森林",
             payload=REGION_EDIT,
         )
     )
 
-    assert response.status_code == 500
-    assert response.json() == {"success": False, "message": "保存区域配置失败"}
+    assert (status, body) == (500, {"success": False, "message": "保存区域配置失败"})
     assert config.regions == INITIAL_REGIONS
     assert regions_file.read_text(encoding="utf-8") == "{"
     assert saved_regions == []
