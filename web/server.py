@@ -365,7 +365,11 @@ class WebServer:
 
                 data = await request.json()
 
-                self.config.set_item("regions", id, data)
+                if not await self.config.set_item_async("regions", id, data):
+                    return JSONResponse({
+                        "success": False,
+                        "message": "保存区域配置失败"
+                    }, status_code=500)
                 return JSONResponse({"success": True, "message": "更新成功"})
             except Exception as e:
                 return JSONResponse({"success": False, "message": str(e)}, status_code=500)
