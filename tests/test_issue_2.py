@@ -167,8 +167,9 @@ async def request(server, method, path, *, payload=None, authenticated=True):
             "unlock_requires": None,
             "description": "",
         },
+        {**REGION_EDIT, "name": None},
     ],
-    ids=["normal-edit", "empty-and-zero-values"],
+    ids=["normal-edit", "empty-and-zero-values", "null-name"],
 )
 def test_region_edit_awaits_save_and_preserves_omitted_fields(modules, payload):
     config = RecordingRegionConfig()
@@ -224,7 +225,11 @@ def test_explicit_metadata_and_nested_values_replace_instead_of_deep_merge(modul
     }
 
 
-@pytest.mark.parametrize("new_name", ["重命名森林", "翠绿草原"])
+@pytest.mark.parametrize(
+    "new_name",
+    ["重命名森林", "新手森林"],
+    ids=["new-display-name", "unchanged-own-name"],
+)
 def test_rename_keeps_query_id_and_subsequent_edits_reach_the_same_region(modules, new_name):
     config = RecordingRegionConfig()
     server = make_server(modules, config)
@@ -258,6 +263,56 @@ def test_rename_keeps_query_id_and_subsequent_edits_reach_the_same_region(module
         assert config.regions["翠绿草原"] == INITIAL_REGIONS["翠绿草原"]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("other_name", "new_name"),
+    [
+        ("翠绿草原", "翠绿草原"),
+        ("草原显示名称", "翠绿草原"),
+        ("草原显示名称", "草原显示名称"),
+    ],
+    ids=["original-name-collision", "other-region-key", "other-region-display-name"],
+)
+def test_conflicting_region_name_is_rejected_without_saving(modules, other_name, new_name):
+    config = RecordingRegionConfig()
+    config.regions["翠绿草原"]["name"] = other_name
+    original_regions = deepcopy(config.regions)
+    status, body = asyncio.run(
+        request(
+            make_server(modules, config), "PUT", "/api/regions/update?id=新手森林",
+            payload={**REGION_EDIT, "id": new_name, "name": new_name},
+        )
+    )
+
+    assert (status, body) == (409, {"detail": "区域名称与其他区域的ID或名称冲突"})
+    assert config.saved_items == []
+    assert config.regions == original_regions
+    assert config.regions["翠绿草原"] == {
+        **INITIAL_REGIONS["翠绿草原"], "name": other_name,
+    }
+
+
+def test_conflicting_region_name_keeps_real_file_and_callbacks_unchanged(modules, real_config):
+    config = real_config
+    regions_file = config.data_path / "regions.json"
+    original_bytes = regions_file.read_bytes()
+    saved_regions = []
+    config.register_update_callback(lambda: saved_regions.append(config.regions))
+
+    status, body = asyncio.run(
+        request(
+            make_server(modules, config), "PUT", "/api/regions/update?id=新手森林",
+            payload={**REGION_EDIT, "id": "翠绿草原", "name": "翠绿草原"},
+        )
+    )
+
+    assert (status, body) == (409, {"detail": "区域名称与其他区域的ID或名称冲突"})
+    assert config.regions == INITIAL_REGIONS
+    assert config.regions["翠绿草原"] == INITIAL_REGIONS["翠绿草原"]
+    assert regions_file.read_bytes() == original_bytes
+    assert regions_file.with_suffix(".json.tmp").exists() is False
+    assert saved_regions == []
 
 
 @pytest.mark.parametrize(
