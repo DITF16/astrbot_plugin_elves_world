@@ -410,3 +410,30 @@ def test_corrupted_region_config_does_not_report_success(modules, real_config):
     assert config.regions == INITIAL_REGIONS
     assert regions_file.read_text(encoding="utf-8") == "{"
     assert saved_regions == []
+
+
+def test_region_without_name_accepts_partial_update(modules):
+    config = RecordingRegionConfig()
+    del config.regions["新手森林"]["name"]
+    original_regions = deepcopy(config.regions)
+    payload = {"stamina_cost": 3}
+    expected_region = {**original_regions["新手森林"], **payload, "id": "新手森林"}
+
+    status, body = asyncio.run(
+        request(
+            make_server(modules, config),
+            "PUT",
+            "/api/regions/update?id=新手森林",
+            payload=payload,
+        )
+    )
+
+    assert (status, body) == (200, {"success": True, "message": "更新成功"})
+    assert config.saved_items == [("regions", "新手森林", expected_region)]
+    assert config.regions == {**original_regions, "新手森林": expected_region}
+    assert config.regions["新手森林"]["id"] == "新手森林"
+    assert config.regions["新手森林"]["stamina_cost"] == 3
+    assert "name" not in config.regions["新手森林"]
+    assert config.regions["新手森林"]["boss"] == "森林守护者"
+    assert config.regions["新手森林"]["events"] == ["treasure_chest", "healing_spring"]
+    assert config.regions["翠绿草原"] == INITIAL_REGIONS["翠绿草原"]

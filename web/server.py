@@ -370,7 +370,7 @@ class WebServer:
 
                 # 表单只提交可编辑字段；名称可变，但区域ID保留以维持现有引用。
                 data = {**region, **data, "id": id}
-                new_name = data["name"]
+                new_name = data.get("name")
                 if isinstance(new_name, str) and new_name:
                     for other_id, other_region in self.config.regions.items():
                         if other_id == id:
