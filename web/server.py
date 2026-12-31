@@ -364,9 +364,32 @@ class WebServer:
                     raise HTTPException(status_code=400, detail="缺少id参数")
 
                 data = await request.json()
+                region = self.config.get_item("regions", id)
+                if region is None:
+                    raise HTTPException(status_code=404, detail="区域不存在")
 
-                self.config.set_item("regions", id, data)
+                # 表单只提交可编辑字段；名称可变，但区域ID保留以维持现有引用。
+                data = {**region, **data, "id": id}
+                new_name = data.get("name")
+                if isinstance(new_name, str) and new_name:
+                    for other_id, other_region in self.config.regions.items():
+                        if other_id == id:
+                            continue
+                        if new_name == other_id or (
+                            isinstance(other_region, dict) and other_region.get("name") == new_name
+                        ):
+                            raise HTTPException(
+                                status_code=409, detail="区域名称与其他区域的ID或名称冲突"
+                            )
+
+                if not await self.config.set_item_async("regions", id, data):
+                    return JSONResponse({
+                        "success": False,
+                        "message": "保存区域配置失败"
+                    }, status_code=500)
                 return JSONResponse({"success": True, "message": "更新成功"})
+            except HTTPException:
+                raise
             except Exception as e:
                 return JSONResponse({"success": False, "message": str(e)}, status_code=500)
 
